@@ -55,3 +55,7 @@
 
 (package! rainbow-delimiters)
 (package! default-text-scale)
+(package! eldoc-box)
+(package! exec-path-from-shell)
+(package! buffer-move)
+(package! gptel)

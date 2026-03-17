@@ -1,6 +1,28 @@
 ;;; $DOOMDIR/config.el -*- lexical-binding: t; -*-
-;; Prevent Doom from ever treating the Home directory as a project
-(setq projectile-ignored-projects '("~/" "/Users/mmar/"))
+;; Projectile: performance + predictable project roots
+(after! projectile
+  ;; Keep $HOME from being treated as a project root.
+  ;; `package.json` in ~/ can trigger top-down root detection.
+  (setq projectile-project-root-files-bottom-up
+        (remove ".git" projectile-project-root-files-bottom-up)
+        projectile-project-root-files
+        (remove "package.json" projectile-project-root-files)
+        projectile-project-root-files-top-down-recurring
+        (remove "package.json" projectile-project-root-files-top-down-recurring)
+        projectile-ignored-projects '("~/" "/Users/mmar/")
+        projectile-indexing-method 'alien
+        projectile-enable-caching t)
+  (dolist (dir '("^\\.elixir_ls$"
+                 "^\\.nextls$"
+                 "^\\.lexical$"
+                 "^_build$"
+                 "^deps$"
+                 "^.shadow-cljs$"
+                 "^.cpcache$"))
+    (add-to-list 'projectile-globally-ignored-directories dir))
+  ;; Ensure these projects are always discoverable in switch-project flows.
+  (dolist (project '("~/dev/clojure/mythometry" "~/dev/elixir/mythoven"))
+    (projectile-add-known-project project)))
 
 ;; Force Magit to stop looking for parent repositories
 (setq magit-repository-directories nil)
@@ -26,6 +48,22 @@
 (setq ns-use-thin-smoothing t) ; Makes fonts look more like VS Code on macOS
 (setq doom-line-spacing 0.2)   ; Adds a tiny bit of "breathing room" between lines
 
+;; Line-based scrolling for stable, predictable Emacs behavior
+(setq scroll-margin 0
+      scroll-step 1
+      scroll-conservatively 101
+      scroll-preserve-screen-position nil
+      auto-window-vscroll nil
+      fast-but-imprecise-scrolling t
+      mouse-wheel-progressive-speed nil
+      mouse-wheel-scroll-amount '(1 ((shift) . 1)))
+(when (fboundp 'pixel-scroll-precision-mode)
+  (pixel-scroll-precision-mode -1))
+
+;; PATH FIX FOR MACOS
+(when (memq window-system '(mac ns x))
+  (exec-path-from-shell-initialize))
+
 ;; ;; Use 'default-text-scale' for smooth, global zooming
 ;; (after! default-text-scale
 ;;   (setq default-text-scale-amount 1) ; Very small steps for fine-tuning on M1
@@ -43,25 +81,186 @@
 ;; (setq display-line-numbers-type 'relative) ; Changed to relative for easier jumping
 (setq org-directory "~/org/")
 
-;; Performance hack for 8GB M1: Use 'alien' indexing to save CPU
-(after! projectile
-  (setq projectile-indexing-method 'alien))
-
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; 2. THE "LOVE ZONE" (CLOJURE & ELIXIR)
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 ;; CLOJURE: Optimized for MythOven logic
-(after! clojure
+(after! clojure-mode
   (add-hook 'clojure-mode-hook #'smartparens-strict-mode)
-  ;; Prevent the error buffer from popping up and stealing focus
-  (setq cider-show-error-buffer nil))
+  (setq cider-show-error-buffer nil)
+
+  ;; Mythometry mode-aware REPL helpers
+  (defvar my/mythometry-root (expand-file-name "~/dev/clojure/mythometry/")
+    "Absolute path to the Mythometry project root.")
+
+  (defvar my/mythometry-networked-start-form
+    "(do (require '[myth.web :as web]) (require '[myth.core]) (web/start!))"
+    "Form to initialize Mythometry in networked mode.")
+
+  (defvar my/mythometry-solo-start-form
+    "(do (require '[myth.core]))"
+    "Form to initialize Mythometry in solo mode.")
+
+  (defun my/cider--mythometry-dir-p (&optional dir)
+    "Return non-nil when DIR (or `default-directory`) is inside Mythometry."
+    (file-in-directory-p (expand-file-name (or dir default-directory))
+                         my/mythometry-root))
+
+  (defun my/cider-start-mythometry-networked ()
+    "Require Mythometry namespaces and start the web bridge in the REPL."
+    (interactive)
+    (unless (cider-connected-p)
+      (user-error "No active CIDER connection"))
+    (cider-interactive-eval my/mythometry-networked-start-form))
+
+  (defun my/cider-start-mythometry-solo ()
+    "Require Mythometry core namespaces in the REPL."
+    (interactive)
+    (unless (cider-connected-p)
+      (user-error "No active CIDER connection"))
+    (cider-interactive-eval my/mythometry-solo-start-form))
+
+  (defun my/cider--start-mythometry-networked-once ()
+    "Run networked startup once after CIDER connects."
+    (remove-hook 'cider-connected-hook #'my/cider--start-mythometry-networked-once)
+    (when (my/cider--mythometry-dir-p (cider-current-dir))
+      (my/cider-start-mythometry-networked)
+      (message "Mythometry networked mode started.")))
+
+  (defun my/cider--start-mythometry-solo-once ()
+    "Run solo startup once after CIDER connects."
+    (remove-hook 'cider-connected-hook #'my/cider--start-mythometry-solo-once)
+    (when (my/cider--mythometry-dir-p (cider-current-dir))
+      (my/cider-start-mythometry-solo)
+      (message "Mythometry solo mode started.")))
+
+  (defun my/cider--clear-mythometry-connect-hooks ()
+    "Clear pending Mythometry CIDER connection startup hooks."
+    (remove-hook 'cider-connected-hook #'my/cider--start-mythometry-networked-once)
+    (remove-hook 'cider-connected-hook #'my/cider--start-mythometry-solo-once))
+
+  (defun my/cider-jack-in-networked ()
+    "Jack in to Mythometry with MYTH_MODE=networked and start web bridge."
+    (interactive)
+    (unless (file-directory-p my/mythometry-root)
+      (user-error "Mythometry root not found: %s" my/mythometry-root))
+    (let ((cider-preferred-build-tool 'clojure-cli)
+          (process-environment (cons "MYTH_MODE=networked" process-environment)))
+      (my/cider--clear-mythometry-connect-hooks)
+      (add-hook 'cider-connected-hook #'my/cider--start-mythometry-networked-once)
+      (cider-jack-in-clj `(:project-dir ,my/mythometry-root))))
+
+  (defun my/cider-jack-in-solo ()
+    "Jack in to Mythometry with MYTH_MODE=solo and require core namespaces."
+    (interactive)
+    (unless (file-directory-p my/mythometry-root)
+      (user-error "Mythometry root not found: %s" my/mythometry-root))
+    (let ((cider-preferred-build-tool 'clojure-cli)
+          (process-environment (cons "MYTH_MODE=solo" process-environment)))
+      (my/cider--clear-mythometry-connect-hooks)
+      (add-hook 'cider-connected-hook #'my/cider--start-mythometry-solo-once)
+      (cider-jack-in-clj `(:project-dir ,my/mythometry-root))))
+
+  (map! :map clojure-mode-map
+        :localleader
+        "j" nil
+        (:prefix ("j" . "jack-in")
+         :desc "Jet Command Builder" "j" #'jet
+         :desc "Jack-in Networked" "n" #'my/cider-jack-in-networked
+         :desc "Jack-in Solo" "s" #'my/cider-jack-in-solo
+         :desc "Start Networked Bridge" "N" #'my/cider-start-mythometry-networked
+         :desc "Start Solo Init" "S" #'my/cider-start-mythometry-solo)
+        :desc "Switch to REPL"    "s i" #'cider-switch-to-repl-buffer)
+
+  (with-eval-after-load 'clojure-ts-mode
+    (map! :map clojure-ts-mode-map
+          :localleader
+          "j" nil
+          (:prefix ("j" . "jack-in")
+           :desc "Jet Command Builder" "j" #'jet
+           :desc "Jack-in Networked" "n" #'my/cider-jack-in-networked
+           :desc "Jack-in Solo" "s" #'my/cider-jack-in-solo
+           :desc "Start Networked Bridge" "N" #'my/cider-start-mythometry-networked
+           :desc "Start Solo Init" "S" #'my/cider-start-mythometry-solo)
+          :desc "Switch to REPL"    "s i" #'cider-switch-to-repl-buffer)))
+
+(after! cider-mode
+  ;; Ensure CIDER buffers always prioritize Mythometry jack-in keys over Doom's
+  ;; default single-key `jet` binding.
+  (map! :map cider-mode-map
+        :localleader
+        "j" nil
+        (:prefix ("j" . "jack-in")
+         :desc "Jet Command Builder" "j" #'jet
+         :desc "Jack-in Networked" "n" #'my/cider-jack-in-networked
+         :desc "Jack-in Solo" "s" #'my/cider-jack-in-solo
+         :desc "Start Networked Bridge" "N" #'my/cider-start-mythometry-networked
+         :desc "Start Solo Init" "S" #'my/cider-start-mythometry-solo)))
+
+;; EGLOT: Stability tweaks
+(after! eglot
+  (setq eglot-ignored-server-capabilities '(:workspaceWatchers :documentHighlightWatcher))
+  (setq eglot-connect-timeout 10) ; Don't hang forever
+  (add-to-list 'eglot-server-programs
+               `(elixir-mode . ("/opt/homebrew/bin/elixir-ls")))
+  (add-to-list 'eglot-server-programs
+               `(clojure-mode . ("/opt/homebrew/bin/clojure-lsp"))))
+
+;; PANIC BUTTON: Kill all LSP and Elixir processes if Emacs hangs
+(defun my/kill-lsp-ghosts ()
+  (interactive)
+  (eglot-shutdown-all)
+  (message "Requested shutdown of all Eglot servers."))
 
 ;; ELIXIR: Optimized for Phoenix development
-(after! elixir
+(after! elixir-mode
   (add-hook 'elixir-mode-hook #'smartparens-strict-mode))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; GPTEL: LLM Chat in Org-mode
+(use-package! gptel
+  :config
+  (setq gptel-default-mode 'org-mode)
+  (setq gptel-backend (gptel-make-gemini "Gemini"
+                        :key (lambda () (auth-source-pick-first-password
+                                         :host "aistudio.google.com"
+                                         :user "apikey"))
+                        :stream t))
+  (setq gptel-model 'gemini-1.5-pro-latest))
+
+;; PANES & BUFFERS: Intuitive Shift-Arrow navigation
+(map! :n "S-<left>"  #'windmove-left
+      :n "S-<right>" #'windmove-right
+      :n "S-<up>"    #'windmove-up
+      :n "S-<down>"  #'windmove-down
+      :n "C-S-<left>"  #'buf-move-left
+      :n "C-S-<right>" #'buf-move-right
+      :n "C-S-<up>"    #'buf-move-up
+      :n "C-S-<down>"  #'buf-move-down)
+
+;; ORG-MODE + WINDMOVE Compatibility
+(after! org
+  (setq org-replace-disputed-keys t)) ; Allows S-Arrows to work for window movement
+
+;; Notes: fast timestamp insertion with explicit timezone for git comparison.
+(defvar my/org-note-timezone "Asia/Seoul"
+  "IANA timezone name used by `my/org-insert-zoned-timestamp'.")
+
+(defun my/org-insert-zoned-timestamp (&optional ask)
+  "Insert current time as Org timestamp plus timezone offset and name.
+With prefix argument ASK, prompt for timezone and save it for later inserts."
+  (interactive "P")
+  (let* ((tz (if ask
+                 (setq my/org-note-timezone
+                       (read-string "TZ (IANA, e.g. Asia/Seoul): "
+                                    my/org-note-timezone))
+               my/org-note-timezone))
+         (process-environment (cons (format "TZ=%s" tz) process-environment))
+         (org-stamp (format-time-string "[%Y-%m-%d %a %H:%M]"))
+         (offset (format-time-string "%z")))
+    (insert (format "%s %s %s" org-stamp offset tz))))
+
 ;; 3. KEYBINDINGS & UTILITIES
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -73,11 +272,108 @@
         (shell-command (format "code %s" (shell-quote-argument file)))
       (message "Buffer is not visiting a file!"))))
 
+;; Workspace safety toggle: jump between a single-window org workspace and
+;; your normal dev workspace layout without losing window state.
+(defvar my/safe-workspace-name "org-safe"
+  "Workspace name for focused/safe mode.")
+
+(defvar my/dev-workspace-fallback "dev"
+  "Fallback workspace name when no previous dev workspace is known.")
+
+(defvar my/workspace-last-dev-name nil
+  "Last non-safe workspace name, used when returning from safe mode.")
+
+(defun my/workspace--switch-or-create (name)
+  "Switch to workspace NAME, creating it when needed."
+  (if (+workspace-exists-p name)
+      (+workspace/switch-to name)
+    (+workspace/new name)))
+
+(defun my/workspace-enter-safe ()
+  "Switch to safe workspace and reduce to one org window."
+  (interactive)
+  (unless (string= (+workspace-current-name) my/safe-workspace-name)
+    (setq my/workspace-last-dev-name (+workspace-current-name)))
+  (my/workspace--switch-or-create my/safe-workspace-name)
+  (delete-other-windows)
+  (find-file "~/dev/clojure/mythometry/org/brainstorm.org")
+  (message "Safe workspace active: %s" my/safe-workspace-name))
+
+(defun my/workspace-enter-dev ()
+  "Return from safe workspace to the last known dev workspace."
+  (interactive)
+  (let ((target (cond ((and my/workspace-last-dev-name
+                            (not (string= my/workspace-last-dev-name my/safe-workspace-name))
+                            (+workspace-exists-p my/workspace-last-dev-name))
+                       my/workspace-last-dev-name)
+                      ((+workspace-exists-p my/dev-workspace-fallback)
+                       my/dev-workspace-fallback)
+                      (t my/dev-workspace-fallback))))
+    (my/workspace--switch-or-create target)
+    (message "Dev workspace active: %s" target)))
+
+(defun my/workspace-toggle-safe-dev ()
+  "Toggle between safe org workspace and your dev workspace."
+  (interactive)
+  (if (string= (+workspace-current-name) my/safe-workspace-name)
+      (my/workspace-enter-dev)
+    (my/workspace-enter-safe)))
+
 (map! :leader
       (:prefix-map ("t" . "toggle")
-       :desc "Smartparens strict mode" "s" #'smartparens-strict-mode)
+       :desc "Smartparens strict mode" "s" #'smartparens-strict-mode
+       :desc "Toggle Safe/Dev Workspace" "d" #'my/workspace-toggle-safe-dev
+       :desc "Enter Safe Workspace" "S" #'my/workspace-enter-safe
+       :desc "Enter Dev Workspace" "D" #'my/workspace-enter-dev)
       (:prefix-map ("o" . "open")
-       :desc "Open in VS Code"        "v" #'my/open-in-vscode))
+       :desc "Open in VS Code"        "v" #'my/open-in-vscode
+       :desc "GPTel Chat"             "g" #'gptel
+       :desc "GPTel Send"             "G" #'gptel-send
+       :desc "Open Mythometry"        "m" (lambda () (interactive) (when (y-or-n-p "Save all buffers before switching?") (save-some-buffers t)) (let ((default-directory "~/dev/clojure/mythometry")) (projectile-find-file)))
+       :desc "Open MythOven"          "O" (lambda () (interactive) (when (y-or-n-p "Save all buffers before switching?") (save-some-buffers t)) (let ((default-directory "~/dev/elixir/mythoven")) (projectile-find-file)))
+       :desc "Project Brainstorm"     "b" (lambda () (interactive) (find-file "~/dev/clojure/mythometry/org/brainstorm.org"))
+       :desc "Project Playbook"       "p" (lambda () (interactive) (find-file "~/dev/clojure/mythometry/org/playbook.org"))
+       :desc "Kill LSP Ghosts"        "K" #'my/kill-lsp-ghosts))
+
+;; Corfu: keep global completion, but never in org-mode buffers.
+(after! corfu
+  (let ((entry (car-safe global-corfu-modes)))
+    (if (and (listp entry) (eq (car entry) 'not))
+        (unless (memq 'org-mode (cdr entry))
+          (setcdr entry (cons 'org-mode (cdr entry))))
+      (setq global-corfu-modes '((not org-mode)))))
+  ;; Re-enable global mode so exclusion changes apply immediately on reload.
+  (when (bound-and-true-p global-corfu-mode)
+    (global-corfu-mode -1)
+    (global-corfu-mode 1)))
+
+;; Org-Mode: Thinking & Playbook setup
+(after! org
+  ;; In org buffers, prioritize prose editing over popup completion UIs.
+  (defun my/org-writing-setup ()
+    (setq-local corfu-auto nil)
+    (when (bound-and-true-p corfu-mode)
+      (corfu-mode -1))
+    (when (bound-and-true-p company-mode)
+      (company-mode -1))
+    (visual-line-mode 1))
+  (add-hook 'org-mode-hook #'my/org-writing-setup)
+  ;; Apply immediately to already-open org buffers on config reload.
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      (when (derived-mode-p 'org-mode)
+        (my/org-writing-setup))))
+  (setq org-capture-templates
+        '(("b" "Brainstorm Idea" entry
+           (file+headline "~/dev/clojure/mythometry/org/brainstorm.org" "Inbox")
+           "* %?\n%i\n%a" :prepend t)
+          ("p" "Playbook Snippet" entry
+           (file+headline "~/dev/clojure/mythometry/org/playbook.org" "Snippets")
+           "* %?\n#+begin_src %^{language}\n%i\n#+end_src\n%a" :prepend t)))
+  (map! :map org-mode-map
+        :localleader
+        (:prefix ("i" . "insert")
+         :desc "Insert zoned timestamp" "z" #'my/org-insert-zoned-timestamp)))
 
 ;; Calva-style "Chord Emulation" (Optional: Remove if you want to learn Doom way)
 (after! smartparens
@@ -100,18 +396,29 @@
   (set-face-foreground 'rainbow-delimiters-depth-5-face "#a9a1e1") ; Light Purple
   )
 
-(after! default-text-scale
-  ;; Set the increment to a very small value (default is 20)
-  (setq default-text-scale-amount 5)
-
-  ;; Map to standard macOS keys for a VS Code feel
-  (map! :n "M-=" #'default-text-scale-increase
-        :n "M--" #'default-text-scale-decrease))
-
-
 (setq evil-escape-delay 0.2) ; Only escapes if typed quickly (200ms)
 (setq evil-escape-key-sequence "fd")
+(map! :i "C-q" #'evil-normal-state)
 
+;; Better Folding
+(map! :n [tab] #'+fold/toggle
+      :n "TAB" #'+fold/toggle)
+
+;; Hover documentation: readable floating docs for LSP/eglot buffers
+(setq eldoc-idle-delay 0.15
+      eldoc-echo-area-use-multiline-p nil)
+
+(use-package! eldoc-box
+  :hook (eglot-managed-mode . eldoc-box-hover-at-point-mode)
+  :init
+  (setq eldoc-box-clear-with-C-g t
+        eldoc-box-only-multi-line t
+        eldoc-box-max-pixel-width 760
+        eldoc-box-max-pixel-height 420
+        eldoc-box-offset '(16 12 18))
+  :config
+  (set-face-attribute 'eldoc-box-border nil :background "#3b4261")
+  (set-face-attribute 'eldoc-box-body nil :background "#1f2335"))
 
 
 ;;;;;;;;;;;;;;;;;;;;;;; OLD STOCK VERSION STARTS  ;;;;;;;;;;;;;;;;;;;;;;;;;
